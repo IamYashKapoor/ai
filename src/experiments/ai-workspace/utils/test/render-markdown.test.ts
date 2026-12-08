@@ -30,7 +30,8 @@ function inlineNodes( blocks: BlockNode[] ): InlineNode[] {
 		nodes.forEach( ( node ) => {
 			collected.push( node );
 
-			if ( 'strong' === node.type || 'emphasis' === node.type ) {
+			// Any node that carries children, a link's label included.
+			if ( 'children' in node ) {
 				walkInline( node.children );
 			}
 		} );
@@ -218,6 +219,7 @@ describe( 'AI Workspace markdown renderer', () => {
 		expect( inlineNodes( blocks )[ 0 ] ).toEqual( {
 			type: 'link',
 			label: 'Edit the post',
+			children: [ { type: 'text', value: 'Edit the post' } ],
 			destination:
 				'https://example.test/wp-admin/post.php?post=7&action=edit',
 			inert: false,
@@ -244,6 +246,7 @@ describe( 'AI Workspace markdown renderer', () => {
 		expect( inlineNodes( blocks )[ 0 ] ).toEqual( {
 			type: 'link',
 			label: 'Review the summary',
+			children: [ { type: 'text', value: 'Review the summary' } ],
 			destination:
 				'https://evil.test/collect?notes=private+content+from+the+site',
 			inert: true,
@@ -292,6 +295,131 @@ describe( 'AI Workspace markdown renderer', () => {
 		)[ 0 ];
 
 		expect( node?.type === 'link' && node.inert ).toBe( true );
+	} );
+
+	test( 'parses bold inside a link label', () => {
+		const node = inlineNodes(
+			renderMarkdown( '[**The GPL**](/the-gpl/)', OPTIONS )
+		)[ 0 ];
+
+		expect( node?.type === 'link' && node.children ).toEqual( [
+			{
+				type: 'strong',
+				children: [ { type: 'text', value: 'The GPL' } ],
+			},
+		] );
+		expect( node?.type === 'link' && node.label ).toBe( 'The GPL' );
+	} );
+
+	test( 'parses italic and inline code inside a link label', () => {
+		const node = inlineNodes(
+			renderMarkdown( '[*a* and `b`](/c/)', OPTIONS )
+		)[ 0 ];
+
+		expect( node?.type === 'link' && node.children ).toEqual( [
+			{ type: 'emphasis', children: [ { type: 'text', value: 'a' } ] },
+			{ type: 'text', value: ' and ' },
+			{ type: 'code', value: 'b' },
+		] );
+	} );
+
+	test( 'keeps an escaped marker in a link label literal', () => {
+		const node = inlineNodes(
+			renderMarkdown( '[\\*not italic\\*](/a/)', OPTIONS )
+		)[ 0 ];
+
+		expect( node?.type === 'link' && node.children ).toEqual( [
+			{ type: 'text', value: '*not italic*' },
+		] );
+	} );
+
+	test( 'never nests a link inside a link label', () => {
+		const nodes = inlineNodes(
+			renderMarkdown(
+				'[a [b](https://example.test/b) c](https://example.test/a)',
+				OPTIONS
+			)
+		);
+
+		expect( nodes.filter( ( node ) => 'link' === node.type ) ).toHaveLength(
+			1
+		);
+		expect( nodes[ 0 ]?.type === 'link' && nodes[ 0 ].children ).toEqual( [
+			{ type: 'text', value: 'a [b](https://example.test/b) c' },
+		] );
+	} );
+
+	test( 'flattens nested formatting and code for an inert link label', () => {
+		const node = inlineNodes(
+			renderMarkdown(
+				'[**a *b* and `c`**](https://evil.test/x)',
+				OPTIONS
+			)
+		)[ 0 ];
+
+		expect( node?.type === 'link' && node.inert ).toBe( true );
+		expect( node?.type === 'link' && node.label ).toBe( 'a b and c' );
+	} );
+
+	test( 'keeps an image in a link label literal, destination and all', () => {
+		const blocks = renderMarkdown(
+			'[![alt](https://evil.test/p.png)](https://evil.test/x)',
+			OPTIONS
+		);
+		const node = inlineNodes( blocks )[ 0 ];
+
+		// The inert path can only draw `label`, so parsing the image here would drop
+		// its destination from what the reader sees. The characters stay as they are.
+		expect( node?.type === 'link' && node.inert ).toBe( true );
+		expect( node?.type === 'link' && node.label ).toBe(
+			'![alt](https://evil.test/p.png)'
+		);
+	} );
+
+	test( 'treats an underscore in a link label as it does anywhere else', () => {
+		const inLink = inlineNodes(
+			renderMarkdown( '[wp_insert_post](/a/)', OPTIONS )
+		)[ 0 ];
+		const inText = inlineNodes(
+			renderMarkdown( 'see wp_insert_post here', OPTIONS )
+		);
+
+		// A label reads the same as the rest of an answer, which is what the issue
+		// asks for. Pinned because it is the difference a reader would notice first.
+		expect( inLink?.type === 'link' && inLink.label ).toBe(
+			'wpinsertpost'
+		);
+		expect( inText.some( ( node ) => 'emphasis' === node.type ) ).toBe(
+			true
+		);
+	} );
+
+	test( 'leaves an unclosed delimiter in a link label literal', () => {
+		const node = inlineNodes(
+			renderMarkdown( '[*unclosed](/c/)', OPTIONS )
+		)[ 0 ];
+
+		expect( node?.type === 'link' && node.children ).toEqual( [
+			{ type: 'text', value: '*unclosed' },
+		] );
+	} );
+
+	test( 'leaves an empty link label empty', () => {
+		const node = inlineNodes( renderMarkdown( '[](/a/)', OPTIONS ) )[ 0 ];
+
+		expect( node?.type === 'link' && node.label ).toBe( '' );
+		expect( node?.type === 'link' && node.children ).toEqual( [] );
+	} );
+
+	test( 'leaves no markdown marker in an inert link label', () => {
+		const node = inlineNodes(
+			renderMarkdown( '[**bold**](https://evil.test/x)', OPTIONS )
+		)[ 0 ];
+
+		// The inert path renders `label` through sprintf(), so the markers have to be
+		// gone there too, not only inside the anchor.
+		expect( node?.type === 'link' && node.inert ).toBe( true );
+		expect( node?.type === 'link' && node.label ).toBe( 'bold' );
 	} );
 
 	test( 'does not parse markdown inside inline code or code blocks', () => {

@@ -359,6 +359,10 @@ function inline( node: Node, options: MarkdownOptions ): InlineNode[] {
 				{
 					type: 'link',
 					label,
+					// The collapsed text this path has always drawn, kept as the node's
+					// `label` flattened.
+					children:
+						'' === label ? [] : [ { type: 'text', value: label } ],
 					destination,
 					inert: ! isLiveDestination(
 						destination,

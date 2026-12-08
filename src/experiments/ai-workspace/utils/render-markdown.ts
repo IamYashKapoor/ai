@@ -20,7 +20,14 @@ export type InlineNode =
 	| { type: 'strong'; children: InlineNode[] }
 	| { type: 'emphasis'; children: InlineNode[] }
 	| { type: 'code'; value: string }
-	| { type: 'link'; label: string; destination: string; inert: boolean }
+	// `label` is always `children` flattened to plain text, for the inert path.
+	| {
+			type: 'link';
+			label: string;
+			children: InlineNode[];
+			destination: string;
+			inert: boolean;
+	  }
 	| { type: 'image'; alt: string; destination: string }
 	// Live-site markup described as text, never drawn; only `renderHtml()` emits it.
 	| {
@@ -228,13 +235,44 @@ function parseBlocks( lines: string[], options: MarkdownOptions ): BlockNode[] {
 }
 
 /**
+ * Flattens inline nodes to plain text, for a place that can only take a string.
+ *
+ * Formatting that parsed is dropped; an unmatched delimiter is ordinary text and stays.
+ *
+ * @param nodes The inline nodes.
+ * @return The text.
+ */
+function flattenInline( nodes: InlineNode[] ): string {
+	return nodes
+		.map( ( node ) => {
+			switch ( node.type ) {
+				case 'text':
+				case 'code':
+					return node.value;
+				case 'strong':
+				case 'emphasis':
+					return flattenInline( node.children );
+				// A label holds none of the others.
+				default:
+					return '';
+			}
+		} )
+		.join( '' );
+}
+
+/**
  * Parses one run of inline markdown.
  *
- * @param text    The inline source.
- * @param options Renderer options.
+ * @param text       The inline source.
+ * @param options    Renderer options.
+ * @param insideLink Whether this run is a link's label, where no link or image opens.
  * @return The inline nodes.
  */
-function parseInline( text: string, options: MarkdownOptions ): InlineNode[] {
+function parseInline(
+	text: string,
+	options: MarkdownOptions,
+	insideLink = false
+): InlineNode[] {
 	const nodes: InlineNode[] = [];
 	let buffer = '';
 	let index = 0;
@@ -266,7 +304,12 @@ function parseInline( text: string, options: MarkdownOptions ): InlineNode[] {
 			}
 		}
 
-		if ( '!' === char && '[' === text.charAt( index + 1 ) ) {
+		// An image never opens inside a label: flattening one would drop its destination.
+		if (
+			'!' === char &&
+			'[' === text.charAt( index + 1 ) &&
+			! insideLink
+		) {
 			const image = matchBracketed( text, index + 1 );
 
 			if ( image ) {
@@ -282,14 +325,19 @@ function parseInline( text: string, options: MarkdownOptions ): InlineNode[] {
 			}
 		}
 
-		if ( '[' === char ) {
+		// A link never nests inside another link's label, as in CommonMark.
+		if ( '[' === char && ! insideLink ) {
 			const link = matchBracketed( text, index );
 
 			if ( link ) {
+				// From the source slice: `link.label` has already had its escapes read.
+				const children = parseInline( link.rawLabel, options, true );
+
 				flush();
 				nodes.push( {
 					type: 'link',
-					label: link.label,
+					label: flattenInline( children ),
+					children,
 					destination: link.destination,
 					inert: ! isLiveDestination(
 						link.destination,
@@ -302,7 +350,13 @@ function parseInline( text: string, options: MarkdownOptions ): InlineNode[] {
 		}
 
 		if ( '*' === char || '_' === char ) {
-			const emphasized = matchEmphasis( text, index, char, options );
+			const emphasized = matchEmphasis(
+				text,
+				index,
+				char,
+				options,
+				insideLink
+			);
 
 			if ( emphasized ) {
 				flush();
@@ -324,17 +378,19 @@ function parseInline( text: string, options: MarkdownOptions ): InlineNode[] {
 /**
  * Matches bold or italic starting at a delimiter.
  *
- * @param text      The inline source.
- * @param start     Index of the delimiter.
- * @param delimiter The delimiter character.
- * @param options   Renderer options.
+ * @param text       The inline source.
+ * @param start      Index of the delimiter.
+ * @param delimiter  The delimiter character.
+ * @param options    Renderer options.
+ * @param insideLink Whether this run is a link's label.
  * @return The node and the index after it, or null when nothing matched.
  */
 function matchEmphasis(
 	text: string,
 	start: number,
 	delimiter: string,
-	options: MarkdownOptions
+	options: MarkdownOptions,
+	insideLink: boolean
 ): { node: InlineNode; end: number } | null {
 	const strong = delimiter + delimiter;
 
@@ -347,7 +403,8 @@ function matchEmphasis(
 					type: 'strong',
 					children: parseInline(
 						text.slice( start + 2, close ),
-						options
+						options,
+						insideLink
 					),
 				},
 				end: close + 2,
@@ -363,7 +420,8 @@ function matchEmphasis(
 				type: 'emphasis',
 				children: parseInline(
 					text.slice( start + 1, close ),
-					options
+					options,
+					insideLink
 				),
 			},
 			end: close + 1,
@@ -378,15 +436,23 @@ function matchEmphasis(
  *
  * @param text  The inline source.
  * @param start Index of the opening bracket.
- * @return The label, destination and index after the construct, or null.
+ * @return The label, its unprocessed source, the destination and the index after the
+ *         construct, or null.
  */
 function matchBracketed(
 	text: string,
 	start: number
-): { label: string; destination: string; end: number } | null {
+): {
+	label: string;
+	rawLabel: string;
+	destination: string;
+	end: number;
+} | null {
 	let index = start + 1;
 	let depth = 1;
 	let label = '';
+	const labelStart = index;
+	let labelEnd = index;
 
 	while ( index < text.length && depth > 0 ) {
 		const char = text.charAt( index );
@@ -403,6 +469,7 @@ function matchBracketed(
 			depth--;
 
 			if ( 0 === depth ) {
+				labelEnd = index;
 				index++;
 				break;
 			}
@@ -444,6 +511,7 @@ function matchBracketed(
 
 	return {
 		label,
+		rawLabel: text.slice( labelStart, labelEnd ),
 		destination: normalizeDestination( destination ),
 		end: index,
 	};
