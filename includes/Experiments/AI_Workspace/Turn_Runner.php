@@ -837,12 +837,12 @@ final class Turn_Runner {
 	}
 
 	/**
-	 * Rebuilds stored messages into SDK message objects.
+	 * Rebuilds stored messages into SDK message objects a later turn may replay.
 	 *
 	 * @since 1.6.0
 	 *
 	 * @param array<string, mixed> $conversation The conversation.
-	 * @return list<\WordPress\AiClient\Messages\DTO\Message> The message objects.
+	 * @return list<\WordPress\AiClient\Messages\DTO\Message> The message objects, without thought parts.
 	 */
 	private function hydrate( array $conversation ): array {
 		$stored   = isset( $conversation['messages'] ) && is_array( $conversation['messages'] ) ? $conversation['messages'] : array();
@@ -864,7 +864,8 @@ final class Turn_Runner {
 			}
 		}
 
-		return $messages;
+		// Every message here is from an earlier turn, so no thought part of it may be replayed.
+		return Prompt_Model_Client::without_replayed_thoughts( $messages );
 	}
 
 	/**

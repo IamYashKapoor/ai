@@ -120,6 +120,7 @@ class Prompt_Model_Client implements Model_Client_Interface {
 	 * Drops thought parts that carry no signature from the conversation.
 	 *
 	 * Anthropic rejects replayed unsigned thinking blocks with a 400 but accepts omitted ones.
+	 * This is the current turn's net; {@see self::without_replayed_thoughts()} handles earlier turns.
 	 *
 	 * @since 1.6.0
 	 *
@@ -127,6 +128,37 @@ class Prompt_Model_Client implements Model_Client_Interface {
 	 * @return list<\WordPress\AiClient\Messages\DTO\Message> The conversation without unsigned thought parts.
 	 */
 	public static function without_unsigned_thoughts( array $messages ): array {
+		return self::without_thoughts( $messages, true );
+	}
+
+	/**
+	 * Drops every thought part from a conversation replayed out of storage.
+	 *
+	 * A signature binds a thinking block to the system instruction and tool list of the turn that
+	 * produced it, and a follow-up turn withholds the propose abilities and writes its own
+	 * instruction, so a block replayed across a turn boundary is refused. Unlike
+	 * {@see self::without_unsigned_thoughts()} this drops signed parts too, which is only safe for
+	 * messages that are not part of the turn being run.
+	 *
+	 * @since x.x.x
+	 *
+	 * @param list<\WordPress\AiClient\Messages\DTO\Message> $messages The stored conversation.
+	 * @return list<\WordPress\AiClient\Messages\DTO\Message> The conversation without thought parts.
+	 */
+	public static function without_replayed_thoughts( array $messages ): array {
+		return self::without_thoughts( $messages, false );
+	}
+
+	/**
+	 * Drops thought parts, and any message they leave with nothing else.
+	 *
+	 * @since x.x.x
+	 *
+	 * @param list<\WordPress\AiClient\Messages\DTO\Message> $messages    The conversation.
+	 * @param bool                                           $keep_signed Whether to keep signed thought parts.
+	 * @return list<\WordPress\AiClient\Messages\DTO\Message> The conversation without those parts.
+	 */
+	private static function without_thoughts( array $messages, bool $keep_signed ): array {
 		$kept = array();
 
 		foreach ( $messages as $message ) {
@@ -137,7 +169,7 @@ class Prompt_Model_Client implements Model_Client_Interface {
 				if ( $part->getChannel()->isThought() ) {
 					$signature = $part->getThoughtSignature();
 
-					if ( null === $signature || '' === $signature ) {
+					if ( ! $keep_signed || null === $signature || '' === $signature ) {
 						$dropped = true;
 						continue;
 					}

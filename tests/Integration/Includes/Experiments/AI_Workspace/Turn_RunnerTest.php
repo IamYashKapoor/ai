@@ -20,7 +20,10 @@ use WordPress\AI\Tests\Integration\Includes\Experiments\AI_Workspace\Fixtures\Te
 use WordPress\AI\Tests\Integration\Includes\Experiments\AI_Workspace\Fixtures\Workspace_Tools;
 use WordPress\AiClient\Messages\DTO\Message;
 use WordPress\AiClient\Messages\DTO\MessagePart;
+use WordPress\AiClient\Messages\Enums\MessagePartChannelEnum;
 use WordPress\AiClient\Messages\Enums\MessageRoleEnum;
+use WordPress\AiClient\Tools\DTO\FunctionCall;
+use WordPress\AiClient\Tools\DTO\FunctionResponse;
 
 /**
  * Turn_Runner system instruction test case.
@@ -30,6 +33,24 @@ use WordPress\AiClient\Messages\Enums\MessageRoleEnum;
  * @covers \WordPress\AI\Experiments\AI_Workspace\Turn_Runner
  */
 class Turn_RunnerTest extends WP_UnitTestCase {
+
+	/**
+	 * The signature a thinking block carried in an earlier turn.
+	 *
+	 * @since x.x.x
+	 *
+	 * @var string
+	 */
+	private const EARLIER_SIGNATURE = 'signature-from-an-earlier-turn';
+
+	/**
+	 * The signature a thinking block carries inside the turn being run.
+	 *
+	 * @since x.x.x
+	 *
+	 * @var string
+	 */
+	private const THIS_TURN_SIGNATURE = 'signature-from-this-turn';
 
 	/**
 	 * Fragment that instructs the model to call the proposal tool.
@@ -626,6 +647,389 @@ class Turn_RunnerTest extends WP_UnitTestCase {
 
 		$this->assertStringNotContainsString( Test_Update_Kind::INSTRUCTION, $instruction );
 		$this->assertStringContainsString( self::PROPOSAL_FRAGMENT, $instruction, 'The drafts kind only creates, so it stays.' );
+	}
+
+	/**
+	 * The stored history of an earlier turn, whose model reply carried a signed thought part.
+	 *
+	 * @since x.x.x
+	 *
+	 * @param bool $follow_up Whether the next turn follows up a proposal outcome.
+	 * @return list<array<string, mixed>> The stored messages.
+	 */
+	private function history_with_a_signed_thought( bool $follow_up ): array {
+		$messages = array(
+			( new Message( MessageRoleEnum::user(), array( new MessagePart( 'Draft a post.' ) ) ) )->toArray(),
+			( new Message(
+				MessageRoleEnum::model(),
+				array(
+					new MessagePart( 'Private reasoning.', MessagePartChannelEnum::thought(), self::EARLIER_SIGNATURE ),
+					new MessagePart( 'Here is a draft.' ),
+				)
+			) )->toArray(),
+		);
+
+		if ( $follow_up ) {
+			// Proposal_Controller appends the outcome as a user message before owing a follow-up.
+			$messages[] = ( new Message(
+				MessageRoleEnum::user(),
+				array( new MessagePart( '{"wp_proposal_outcome":{"status":"approved"}}' ) )
+			) )->toArray();
+		}
+
+		return $messages;
+	}
+
+	/**
+	 * Runs one turn over that history and returns the thought parts the model was handed.
+	 *
+	 * @since x.x.x
+	 *
+	 * @param bool $follow_up Whether the turn follows up a proposal outcome.
+	 * @return list<\WordPress\AiClient\Messages\DTO\MessagePart> The thought parts the model received.
+	 */
+	private function replayed_thought_parts( bool $follow_up ): array {
+		$user_id = self::$user_ids['administrator'];
+		wp_set_current_user( $user_id );
+
+		$store                    = new Conversation_Store();
+		$conversation             = $store->create( $user_id, Tool_Selector::SCOPE_SITE );
+		$conversation['messages'] = $this->history_with_a_signed_thought( $follow_up );
+
+		$client = new Instruction_Recording_Model_Client();
+		$runner = new Turn_Runner( new Tool_Selector(), $store, $client );
+
+		$runner->run( $conversation, $follow_up ? '' : 'Thanks, carry on.', null, $follow_up );
+
+		$this->assertNotEmpty( $client->received, 'The turn must reach the model for this to prove anything.' );
+
+		return $this->thought_parts_of( $client->received );
+	}
+
+	/**
+	 * Returns the thought parts of a conversation.
+	 *
+	 * @since x.x.x
+	 *
+	 * @param list<\WordPress\AiClient\Messages\DTO\Message> $messages The conversation.
+	 * @return list<\WordPress\AiClient\Messages\DTO\MessagePart> The thought parts.
+	 */
+	private function thought_parts_of( array $messages ): array {
+		$thoughts = array();
+
+		foreach ( $messages as $message ) {
+			foreach ( $message->getParts() as $part ) {
+				if ( ! $part->getChannel()->isThought() ) {
+					continue;
+				}
+
+				$thoughts[] = $part;
+			}
+		}
+
+		return $thoughts;
+	}
+
+	/**
+	 * A follow-up turn replays no thought from an earlier turn (#1511 variant A).
+	 *
+	 * @since x.x.x
+	 */
+	public function test_a_follow_up_turn_replays_no_thought_from_an_earlier_turn(): void {
+		$this->assertSame( array(), $this->replayed_thought_parts( true ) );
+	}
+
+	/**
+	 * A normal turn replays no thought from an earlier turn (#1511 variant B).
+	 *
+	 * @since x.x.x
+	 */
+	public function test_a_normal_turn_replays_no_thought_from_an_earlier_turn(): void {
+		$this->assertSame( array(), $this->replayed_thought_parts( false ) );
+	}
+
+	/**
+	 * Dropping the thought part keeps the rest of the message the model wrote.
+	 *
+	 * @since x.x.x
+	 */
+	public function test_replayed_history_keeps_the_text_beside_a_dropped_thought(): void {
+		$user_id = self::$user_ids['administrator'];
+		wp_set_current_user( $user_id );
+
+		$store                    = new Conversation_Store();
+		$conversation             = $store->create( $user_id, Tool_Selector::SCOPE_SITE );
+		$conversation['messages'] = $this->history_with_a_signed_thought( false );
+
+		$client = new Instruction_Recording_Model_Client();
+		$runner = new Turn_Runner( new Tool_Selector(), $store, $client );
+
+		$runner->run( $conversation, 'Thanks, carry on.', null, false );
+
+		$this->assertNotEmpty( $client->received );
+
+		$texts = array();
+
+		foreach ( $client->received as $message ) {
+			foreach ( $message->getParts() as $part ) {
+				$text = $part->getText();
+
+				if ( ! is_string( $text ) || '' === $text ) {
+					continue;
+				}
+
+				$texts[] = $text;
+			}
+		}
+
+		$this->assertContains( 'Here is a draft.', $texts );
+		$this->assertNotContains( 'Private reasoning.', $texts );
+	}
+
+	/**
+	 * A stored message that is nothing but a thought part is left out of the replay entirely.
+	 *
+	 * @since x.x.x
+	 */
+	public function test_a_thought_only_stored_message_is_dropped_whole(): void {
+		$user_id = self::$user_ids['administrator'];
+		wp_set_current_user( $user_id );
+
+		$store                    = new Conversation_Store();
+		$conversation             = $store->create( $user_id, Tool_Selector::SCOPE_SITE );
+		$conversation['messages'] = array(
+			( new Message( MessageRoleEnum::user(), array( new MessagePart( 'Draft a post.' ) ) ) )->toArray(),
+			( new Message(
+				MessageRoleEnum::model(),
+				array( new MessagePart( 'Only thinking.', MessagePartChannelEnum::thought(), self::EARLIER_SIGNATURE ) )
+			) )->toArray(),
+		);
+
+		$client = new Instruction_Recording_Model_Client();
+		$runner = new Turn_Runner( new Tool_Selector(), $store, $client );
+
+		$runner->run( $conversation, 'Thanks, carry on.', null, false );
+
+		// The stored user message and this turn's message, with the thought-only message gone.
+		$this->assertCount( 2, $client->received );
+
+		foreach ( $client->received as $message ) {
+			$this->assertTrue( $message->getRole()->isUser(), 'The model message held nothing but a thought.' );
+		}
+	}
+
+	/**
+	 * The approve shape replays its tool call and result, and loses only the thinking block.
+	 *
+	 * This is the history the bug report produces: the model thought, called the propose ability,
+	 * read the result, and the person then approved. A provider refuses a tool call whose result
+	 * is replayed without it, so the pair has to survive the thought part being removed.
+	 *
+	 * @since x.x.x
+	 */
+	public function test_the_approve_shape_keeps_its_tool_call_and_result(): void {
+		$user_id = self::$user_ids['administrator'];
+		wp_set_current_user( $user_id );
+
+		$store                    = new Conversation_Store();
+		$conversation             = $store->create( $user_id, Tool_Selector::SCOPE_SITE );
+		$conversation['messages'] = array(
+			( new Message( MessageRoleEnum::user(), array( new MessagePart( 'Draft a post.' ) ) ) )->toArray(),
+			( new Message(
+				MessageRoleEnum::model(),
+				array(
+					new MessagePart( 'I should propose a draft.', MessagePartChannelEnum::thought(), self::EARLIER_SIGNATURE ),
+					new MessagePart( new FunctionCall( 'call_propose', Propose_Drafts::ABILITY, array( 'title' => 'A draft' ) ) ),
+				)
+			) )->toArray(),
+			( new Message(
+				MessageRoleEnum::user(),
+				array( new MessagePart( new FunctionResponse( 'call_propose', Propose_Drafts::ABILITY, array( 'wp_tool_result' => array( 'ok' => true ) ) ) ) )
+			) )->toArray(),
+			( new Message(
+				MessageRoleEnum::user(),
+				array( new MessagePart( '{"wp_proposal_outcome":{"status":"approved"}}' ) )
+			) )->toArray(),
+		);
+
+		$client = new Instruction_Recording_Model_Client();
+		$runner = new Turn_Runner( new Tool_Selector(), $store, $client );
+
+		$runner->run( $conversation, '', null, true );
+
+		$this->assertNotEmpty( $client->received );
+
+		$calls     = 0;
+		$responses = 0;
+
+		foreach ( $client->received as $message ) {
+			foreach ( $message->getParts() as $part ) {
+				if ( null !== $part->getFunctionCall() ) {
+					++$calls;
+
+					continue;
+				}
+
+				if ( null === $part->getFunctionResponse() ) {
+					continue;
+				}
+
+				++$responses;
+			}
+		}
+
+		$this->assertSame( 1, $calls, 'The tool call must still be replayed.' );
+		$this->assertSame( 1, $responses, 'Its result must still be replayed beside it.' );
+		$this->assertSame( array(), $this->thought_parts_of( $client->received ) );
+	}
+
+	/**
+	 * The thought parts of the turn being run are replayed across its own tool-call rounds.
+	 *
+	 * Anthropic needs the thinking block kept while a tool call is answered; only earlier turns
+	 * are stripped.
+	 *
+	 * @since x.x.x
+	 */
+	public function test_this_turn_keeps_its_signed_thought_across_tool_rounds(): void {
+		$user_id = self::$user_ids['administrator'];
+		wp_set_current_user( $user_id );
+
+		$store        = new Conversation_Store();
+		$conversation = $store->create( $user_id, Tool_Selector::SCOPE_SITE );
+
+		$client = new Scripted_Rounds_Model_Client(
+			array(
+				new Message(
+					MessageRoleEnum::model(),
+					array(
+						new MessagePart( 'I should search first.', MessagePartChannelEnum::thought(), self::THIS_TURN_SIGNATURE ),
+						new MessagePart( new FunctionCall( 'call_search', Tool_Selector::SEARCH_ABILITY, array( 'search' => 'hello' ) ) ),
+					)
+				),
+				new Message( MessageRoleEnum::model(), array( new MessagePart( 'Found nothing.' ) ) ),
+			)
+		);
+
+		$runner = new Turn_Runner( new Tool_Selector(), $store, $client );
+		$runner->run( $conversation, 'Search for hello' );
+
+		$this->assertCount( 2, $client->rounds, 'The tool call must produce a second round.' );
+
+		$signatures = array();
+
+		foreach ( $this->thought_parts_of( $client->rounds[1] ) as $part ) {
+			$signatures[] = $part->getThoughtSignature();
+		}
+
+		$this->assertSame( array( self::THIS_TURN_SIGNATURE ), $signatures );
+	}
+
+	/**
+	 * The stored conversation keeps its thought parts; only the replay drops them.
+	 *
+	 * @since x.x.x
+	 */
+	public function test_the_stored_conversation_keeps_its_thought_parts(): void {
+		$user_id = self::$user_ids['administrator'];
+		wp_set_current_user( $user_id );
+
+		$store                    = new Conversation_Store();
+		$conversation             = $store->create( $user_id, Tool_Selector::SCOPE_SITE );
+		$conversation['messages'] = $this->history_with_a_signed_thought( false );
+		$store->save( $conversation );
+
+		$runner = new Turn_Runner( new Tool_Selector(), $store, new Instruction_Recording_Model_Client() );
+		$runner->run( $conversation, 'Thanks, carry on.', null, false );
+
+		$saved      = $store->get( $conversation['id'], $user_id );
+		$signatures = array();
+
+		foreach ( $saved['messages'] as $message ) {
+			foreach ( $message['parts'] as $part ) {
+				if ( ! isset( $part['thoughtSignature'] ) ) {
+					continue;
+				}
+
+				$signatures[] = $part['thoughtSignature'];
+			}
+		}
+
+		$this->assertContains( self::EARLIER_SIGNATURE, $signatures );
+	}
+}
+
+/**
+ * A model client that answers each round from a script and records what it was handed.
+ *
+ * @since x.x.x
+ */
+class Scripted_Rounds_Model_Client implements Model_Client_Interface {
+
+	/**
+	 * The messages handed to the model, one entry per round.
+	 *
+	 * @since x.x.x
+	 *
+	 * @var list<list<\WordPress\AiClient\Messages\DTO\Message>>
+	 */
+	public $rounds = array();
+
+	/**
+	 * The scripted replies, in order.
+	 *
+	 * @since x.x.x
+	 *
+	 * @var list<\WordPress\AiClient\Messages\DTO\Message>
+	 */
+	private $replies;
+
+	/**
+	 * Constructor.
+	 *
+	 * @since x.x.x
+	 *
+	 * @param list<\WordPress\AiClient\Messages\DTO\Message> $replies The scripted replies, in order.
+	 */
+	public function __construct( array $replies ) {
+		$this->replies = $replies;
+	}
+
+	/**
+	 * {@inheritDoc}
+	 */
+	public function supports_text_generation(): bool {
+		return true;
+	}
+
+	/**
+	 * {@inheritDoc}
+	 */
+	public function supports_function_calling(): bool {
+		return true;
+	}
+
+	/**
+	 * {@inheritDoc}
+	 *
+	 * @param list<\WordPress\AiClient\Messages\DTO\Message> $messages           The conversation so far.
+	 * @param list<string>                                   $ability_names      Declared abilities.
+	 * @param string                                         $system_instruction The system instruction.
+	 * @param callable|null                                  $on_text            Text delta callback.
+	 * @return \WordPress\AiClient\Messages\DTO\Message The reply.
+	 */
+	public function generate( array $messages, array $ability_names, string $system_instruction, ?callable $on_text = null ) {
+		unset( $ability_names, $system_instruction, $on_text );
+
+		$this->rounds[] = $messages;
+
+		$reply = array_shift( $this->replies );
+
+		if ( null === $reply ) {
+			return new Message( MessageRoleEnum::model(), array( new MessagePart( 'Done.' ) ) );
+		}
+
+		return $reply;
 	}
 }
 
